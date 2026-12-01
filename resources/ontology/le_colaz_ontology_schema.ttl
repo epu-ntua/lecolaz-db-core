@@ -5,6 +5,7 @@
 @prefix xsd:   <http://www.w3.org/2001/XMLSchema#> .
 @prefix bot:   <https://w3id.org/bot#> .
 @prefix sosa:  <http://www.w3.org/ns/sosa/> .
+@prefix ssn:   <http://www.w3.org/ns/ssn/> .
 @prefix skos:  <http://www.w3.org/2004/02/skos/core#> .
 @prefix dct:   <http://purl.org/dc/terms/> .
 @prefix prov:  <http://www.w3.org/ns/prov#> .
@@ -20,7 +21,7 @@
 <https://w3id.org/lecolaz/> a owl:Ontology ;
     rdfs:label "Le'Colaz Ontology" ;
     rdfs:comment "Ontology for the Le'Colaz platform, supporting BIM, sensor, simulation and lifecycle data for modular construction components." ;
-    owl:versionInfo "0.6" ;
+    owl:versionInfo "0.7" ;
     owl:imports <https://w3id.org/bot> ;
     owl:imports <http://www.w3.org/ns/sosa/> .
 
@@ -29,12 +30,14 @@
 leco:PilotSite a owl:Class ;
     rdfs:label "Pilot Site" ;
     rdfs:comment "A physical location or area that contains one or more buildings" ;
-    rdfs:subClassOf bot:Site .
+    rdfs:subClassOf bot:Site ;
+    rdfs:subClassOf sosa:FeatureOfInterest .
 
 leco:Building a owl:Class ;
     rdfs:label "Building" ;
     rdfs:comment "A building represented in the Le’ Colaz platform and linked to BIM, simulation, sensor and lifecycle data." ;
-    rdfs:subClassOf bot:Building .
+    rdfs:subClassOf bot:Building ;
+    rdfs:subClassOf sosa:FeatureOfInterest .
 
 leco:Storey a owl:Class ;
     rdfs:label "Storey" ;
@@ -87,7 +90,7 @@ leco:Sensor a owl:Class ;
 
 leco:Observation a owl:Class ;
     rdfs:label "Observation" ;
-    rdfs:comment "An Observation estimates or calculates a value of a property of a FeatureOfInterest. Links to a Sensor to describe what made the Observation and how; links to an ObservableProperty to describe what the result is an estimate of, and to a FeatureOfInterest to detail what that property was associated with." ;
+    rdfs:comment "An Observation estimates or calculates a value of a property of a FeatureOfInterest. Links to a Sensor to describe what made the Observation and how; links to an ObservableProperty to describe what the result is an estimate of, and to a FeatureOfInterest to detail what that property was associated with. Observations derived from sensors link to exactly one Sensor; simulation Observations have no Sensor and link to exactly one SimulationRun. The feature of interest is at most one and is omitted when unknown." ;
     rdfs:subClassOf sosa:Observation .
 
 leco:ObservableProperty a owl:Class ;
@@ -112,11 +115,6 @@ leco:EnergyModelDataset a owl:Class ;
 leco:WeatherDataset a owl:Class ;
     rdfs:label "Weather Dataset" ;
     rdfs:comment "A dataset containing meteorological data." ;
-    rdfs:subClassOf leco:Dataset .
-
-leco:SensorDataset a owl:Class ;
-    rdfs:label "Sensor Dataset" ;
-    rdfs:comment "A dataset containing sensor data or sensor metadata." ;
     rdfs:subClassOf leco:Dataset .
 
 leco:DPPDataset a owl:Class ;
@@ -214,11 +212,11 @@ leco:relatedToUseCase a owl:ObjectProperty ;
     rdfs:domain leco:Dataset ;
     rdfs:range leco:UseCase .
 
-leco:hasObservation a owl:ObjectProperty ;
-    rdfs:label "has observation" ;
-    rdfs:comment "Links a sensor dataset to the observations it contains." ;
-    rdfs:domain leco:SensorDataset ;
-    rdfs:range leco:Observation .
+leco:hasObservableProperty a owl:ObjectProperty ;
+    rdfs:label "has observable property" ;
+    rdfs:comment "Links a feature of interest (leco:Space, leco:ModularComponent, leco:Building or leco:PilotSite) to the observable properties that belong to it. Intended for validation: the observed property of an Observation should be one of the properties of its feature of interest. No rdfs:domain is declared on purpose (multi-class application scope)." ;
+    rdfs:range leco:ObservableProperty ;
+    skos:closeMatch ssn:hasProperty .
 
 leco:usesEnergyModelDataset a owl:ObjectProperty ;
     rdfs:label "uses energy model dataset" ;
@@ -232,6 +230,13 @@ leco:simulates a owl:ObjectProperty ;
     rdfs:comment "Links a simulation run to the observable property it simulates." ;
     rdfs:domain leco:SimulationRun ;
     rdfs:range leco:ObservableProperty .
+
+leco:madeBySimulationRun a owl:ObjectProperty ;
+    rdfs:label "made by simulation run" ;
+    rdfs:comment "Links an observation to the simulation run that produced it. Observations derived from sensors use sosa:madeBySensor instead." ;
+    rdfs:domain leco:Observation ;
+    rdfs:range leco:SimulationRun ;
+    skos:closeMatch prov:wasGeneratedBy .
 
 leco:usesWeatherDataset a owl:ObjectProperty ;
     rdfs:label "uses weather dataset" ;
@@ -532,13 +537,6 @@ leco:hasSensorId a owl:DatatypeProperty ;
     rdfs:comment "Unique sensor identifier." ;
     rdfs:domain leco:Sensor ;
     rdfs:range xsd:string .
-
-leco:hasSensorType a owl:DatatypeProperty ;
-    rdfs:label "has sensor type" ;
-    rdfs:comment "Type/category of sensor (e.g. temperature, strain)." ;
-    rdfs:domain leco:Sensor ;
-    rdfs:range xsd:string ;
-    skos:closeMatch dct:type .
 
 leco:hasAccuracy a owl:DatatypeProperty ;
     rdfs:label "has accuracy" ;
