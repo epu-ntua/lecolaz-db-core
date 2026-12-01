@@ -1,18 +1,21 @@
 # app/ontology/service.py
 """
 OntologyService orchestrates the Postgres -> RDF -> Fuseki sync flow for BIM
-and simulation datasets:
+datasets, simulation datasets and sensors:
 
-    1. Read the newly persisted entities (bim_datasets/bim_storeys/bim_spaces,
-       or simulation_datasets/simulation_variables).
+    1. Read the persisted entities (bim_datasets/bim_storeys/bim_spaces,
+       simulation_datasets/simulation_variables, or sensors and the
+       observation types they have values for).
     2. Build an rdflib Graph from them (RdfModelBuilder).
     3. Serialize to Turtle and validate it parses (TurtleSerializer).
-    4. PUT it to Fuseki as the dataset's named graph (FusekiClient).
-    5. Record success/failure on datasets.kg_synced* in its own transaction.
+    4. PUT it to Fuseki as the source's named graph (FusekiClient).
+    5. Record success/failure on datasets.kg_synced* in its own transaction
+       (BIM/simulation only: sensors have no datasets row).
 
 RDF build/serialization and Fuseki failures are recorded on the dataset row
-and returned as a failed SyncResult; DB errors and a missing dataset
-(BimDatasetNotFoundError / SimulationDatasetNotFoundError) raise.
+(if any) and returned as a failed SyncResult; DB errors and a missing source
+(BimDatasetNotFoundError / SimulationDatasetNotFoundError / SensorNotFoundError)
+raise.
 
 It also reloads the ontology schema from its file in the repo into Fuseki's
 schema graph (reload_schema); failures there raise.
@@ -27,9 +30,16 @@ from typing import Callable
 from rdflib import Graph
 
 from app.core.config import settings
-from app.ontology.config import build_graph_uri, build_schema_graph_uri, build_simulation_graph_uri
+from app.ontology.config import (
+    build_graph_uri,
+    build_schema_graph_uri,
+    build_sensor_graph_uri,
+    build_simulation_graph_uri,
+)
 from app.ontology.dto import (
     BimDatasetDTO,
+    SensorDTO,
+    SensorObservationTypeDTO,
     SimulationDatasetDTO,
     SimulationVariableDTO,
     SpaceDTO,
@@ -41,6 +51,7 @@ from app.ontology.exceptions import (
     OntologyServiceError,
     OntologyValidationError,
     SchemaFileError,
+    SensorNotFoundError,
     SimulationDatasetNotFoundError,
 )
 from app.ontology.fuseki_client import FusekiClient
@@ -50,6 +61,8 @@ from app.storage.postgres.bim_space_store import BimSpaceStore
 from app.storage.postgres.bim_store import BimStore
 from app.storage.postgres.bim_storey_store import BimStoreyStore
 from app.storage.postgres.dataset_store import DatasetStore
+from app.storage.postgres.observation_value_store import ObservationValueStore
+from app.storage.postgres.sensor_store import SensorStore
 from app.storage.postgres.simulation_store import SimulationStore
 from app.storage.postgres.simulation_variable_store import SimulationVariableStore
 
@@ -69,6 +82,8 @@ class OntologyService:
         dataset_store: DatasetStore | None = None,
         simulation_store: SimulationStore | None = None,
         simulation_variable_store: SimulationVariableStore | None = None,
+        sensor_store: SensorStore | None = None,
+        observation_value_store: ObservationValueStore | None = None,
         schema_path: str | None = None,
     ) -> None:
         self._rdf_model_builder = rdf_model_builder or RdfModelBuilder()
@@ -80,6 +95,8 @@ class OntologyService:
         self._dataset_store = dataset_store or DatasetStore()
         self._simulation_store = simulation_store or SimulationStore()
         self._simulation_variable_store = simulation_variable_store or SimulationVariableStore()
+        self._sensor_store = sensor_store or SensorStore()
+        self._observation_value_store = observation_value_store or ObservationValueStore()
         self._schema_path = Path(schema_path or settings.LECO_SCHEMA_PATH)
 
     def sync_bim_dataset(self, *, bim_dataset_id: uuid.UUID) -> SyncResult:
@@ -98,6 +115,15 @@ class OntologyService:
             dataset_id=simulation_data.dataset_id,
             graph_uri=build_simulation_graph_uri(simulation_data.simulation_dataset_id),
             build_graph=lambda: self._rdf_model_builder.build_simulation(simulation_data),
+        )
+
+    def sync_sensor(self, *, sensor_id: uuid.UUID) -> SyncResult:
+        sensor_data = self._load_sensor(sensor_id)
+        return self._sync(
+            source_id=sensor_data.id,
+            dataset_id=None,
+            graph_uri=build_sensor_graph_uri(sensor_data.id),
+            build_graph=lambda: self._rdf_model_builder.build_sensor(sensor_data),
         )
 
     def resync_unsynced_datasets(self) -> dict:
@@ -131,6 +157,42 @@ class OntologyService:
 
         return {
             "total": total,
+            "succeeded": succeeded,
+            "failed": failed,
+            "errors": errors,
+        }
+
+    def sync_all_sensors(self) -> dict:
+        """Rebuilds the graph of every registered sensor.
+
+        Sensors have no kg_synced state, and their graphs change when a type gets
+        its first readings or a link changes, so all of them are rebuilt each time
+        (PUT replaces the graph, so unchanged sensors end up identical). Graphs of
+        sensors that are no longer registered are not deleted.
+        """
+        sensors = self._sensor_store.list_registered()
+
+        succeeded = 0
+        failed = 0
+        errors: list[dict] = []
+
+        for row in sensors:
+            try:
+                result = self.sync_sensor(sensor_id=row["id"])
+            except Exception as exc:
+                logger.exception("Ontology sensor sync failed to run for sensor_id=%s", row["id"])
+                failed += 1
+                errors.append({"sensor_id": str(row["id"]), "error": str(exc)})
+                continue
+
+            if result.success:
+                succeeded += 1
+            else:
+                failed += 1
+                errors.append({"sensor_id": str(row["id"]), "error": result.error})
+
+        return {
+            "total": len(sensors),
             "succeeded": succeeded,
             "failed": failed,
             "errors": errors,
@@ -182,7 +244,7 @@ class OntologyService:
         self,
         *,
         source_id: uuid.UUID,
-        dataset_id: uuid.UUID,
+        dataset_id: uuid.UUID | None,
         graph_uri: str,
         build_graph: Callable[[], Graph],
     ) -> SyncResult:
@@ -199,7 +261,9 @@ class OntologyService:
                 graph_uri,
                 error_message,
             )
-            self._mark_sync_failed(dataset_id, error_message)
+            # Sensors have no datasets row (dataset_id None), so there is no sync state to record.
+            if dataset_id is not None:
+                self._mark_sync_failed(dataset_id, error_message)
             return SyncResult(
                 source_id=source_id,
                 dataset_id=dataset_id,
@@ -211,7 +275,8 @@ class OntologyService:
             )
 
         synced_at = datetime.now(timezone.utc)
-        self._mark_sync_succeeded(dataset_id, synced_at)
+        if dataset_id is not None:
+            self._mark_sync_succeeded(dataset_id, synced_at)
         logger.info(
             "Ontology sync succeeded for source_id=%s dataset_id=%s graph=%s triples=%d",
             source_id,
@@ -316,6 +381,24 @@ class OntologyService:
                     space_global_id=space_global_id_by_id.get(v["bim_space_id"]),
                 )
                 for v in variables
+            ],
+        )
+
+    def _load_sensor(self, sensor_id: uuid.UUID) -> SensorDTO:
+        sensor = self._sensor_store.get_registered_by_id(sensor_id)
+        if sensor is None:
+            raise SensorNotFoundError(f"Registered sensor {sensor_id} not found")
+
+        observation_types = self._observation_value_store.list_observation_types(sensor_id)
+
+        return SensorDTO(
+            id=sensor["id"],
+            external_id=sensor["external_id"],
+            name=sensor["name"],
+            bim_dataset_id=sensor["bim_dataset_id"],
+            observation_types=[
+                SensorObservationTypeDTO(id=t["id"], label=t["label"], unit=t["unit"])
+                for t in observation_types
             ],
         )
 

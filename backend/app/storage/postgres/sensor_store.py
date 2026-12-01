@@ -137,6 +137,19 @@ class SensorStore:
         with self._session_factory() as session:
             return [dict(row) for row in session.execute(statement).mappings()]
 
+    def get_registered_by_id(self, sensor_id: uuid.UUID) -> Optional[Dict[str, Any]]:
+        """Return one registered sensor; same visibility rules as list_registered."""
+        statement = select(
+            Sensor.id, Sensor.external_id, Sensor.name, Sensor.bim_dataset_id,
+        ).where(
+            Sensor.id == sensor_id,
+            Sensor.sensor_family.in_(("ham", "openmeteo")),
+            Sensor.external_id.is_not(None),
+        )
+        with self._session_factory() as session:
+            row = session.execute(statement).mappings().one_or_none()
+            return dict(row) if row is not None else None
+
     def update_registration_fields(
         self, sensor_family: str, selections: List[Dict[str, Any]]
     ) -> None:

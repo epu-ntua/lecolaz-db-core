@@ -67,10 +67,28 @@ class SimulationDatasetDTO:
 
 
 @dataclass(frozen=True)
+class SensorObservationTypeDTO:
+    id: uuid.UUID
+    label: str
+    unit: str | None
+
+
+@dataclass(frozen=True)
+class SensorDTO:
+    id: uuid.UUID
+    external_id: str
+    name: str
+    bim_dataset_id: uuid.UUID | None
+    # Only the types the sensor has recorded values for.
+    observation_types: list[SensorObservationTypeDTO] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class SyncResult:
-    # bim_dataset_id or simulation_dataset_id, depending on what was synced
+    # bim_dataset_id, simulation_dataset_id or sensor id, depending on what was synced
     source_id: uuid.UUID
-    dataset_id: uuid.UUID
+    # None for sensors: they have no datasets row
+    dataset_id: uuid.UUID | None
     graph_uri: str
     success: bool
     triple_count: int

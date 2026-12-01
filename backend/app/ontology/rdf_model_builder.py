@@ -41,6 +41,7 @@ variable_name        -> leco:ObservableProperty (+ sosa:ObservableProperty),
     EnergyModelDataset leco:simulatesBuilding Building (only when linked to a BIM dataset)
     SimulationRun leco:usesEnergyModelDataset EnergyModelDataset
     SimulationRun leco:simulates              <ObservableProperty concept>
+    Observation   leco:madeBySimulationRun    SimulationRun (exactly one; no sosa:madeBySensor)
     Observation   sosa:observedProperty       <ObservableProperty concept>
     Observation   sosa:hasFeatureOfInterest   Space (when the zone matched a BIM space)
     Observation   leco:timeSeriesRef          API URL returning its timeseries
@@ -54,10 +55,28 @@ word capitalised, joined: "Zone Mean Air Temperature" -> leco:ZoneMeanAirTempera
 the same URI, so every simulation graph that uses a concept writes identical
 definition triples; concepts are not stored in a shared graph.
 
-Timeseries values stay in Postgres. No Observation -> SimulationRun link is
-emitted (the schema has none); the simulation's named graph gives provenance.
-Observation URIs are keyed by simulation_dataset id + ESO variable id, so they
-are stable across reprocessing.
+Timeseries values stay in Postgres. Observation URIs are keyed by
+simulation_dataset id + ESO variable id, so they are stable across reprocessing.
+
+Sensor mapping, build_sensor():
+
+sensors           -> leco:Sensor (+ sosa:Sensor)
+observation_types -> leco:Observation (+ sosa:Observation), one per type the
+                     sensor has recorded values for (one Observation per time series)
+type label        -> leco:ObservableProperty (+ sosa:ObservableProperty),
+                     same concept naming rule as simulations
+
+    Sensor      leco:hasSensorId            sensors.external_id (the provider's id)
+    Sensor      sosa:observes               <ObservableProperty concept>
+    Observation sosa:madeBySensor           Sensor (exactly one)
+    Observation sosa:observedProperty       <ObservableProperty concept>
+    Observation sosa:hasFeatureOfInterest   Building (only when the sensor is linked to a BIM dataset)
+    Observation leco:timeSeriesRef          API URL returning the time range of its series
+                                            (GET /sensors/{id}/timeseries/bounds)
+
+Sensors linked to a modular component get no feature of interest yet:
+components are not published to Fuseki. Type labels are stripped of HTML
+markup (the HAM catalog has some) before they become concept URIs/labels.
 """
 
 import re
@@ -67,7 +86,7 @@ from rdflib import Graph, Literal, Namespace, RDF, RDFS, URIRef
 from rdflib.namespace import DCTERMS, XSD
 
 from app.core.config import settings
-from app.ontology.dto import BimDatasetDTO, SimulationDatasetDTO
+from app.ontology.dto import BimDatasetDTO, SensorDTO, SimulationDatasetDTO
 
 BOT = Namespace("https://w3id.org/bot#")
 SOSA = Namespace("http://www.w3.org/ns/sosa/")
@@ -137,12 +156,52 @@ class RdfModelBuilder:
 
         for variable in sim.variables:
             concept_uri = self._observable_property_uri(variable.variable_name)
-            self._add_observable_property_triples(graph, concept_uri, variable)
+            self._add_observable_property_triples(graph, concept_uri, variable.variable_name, variable.unit)
             graph.add((run_uri, self._leco.simulates, concept_uri))
 
             observation_uri = self._observation_uri(sim.simulation_dataset_id, variable.variable_id)
             self._add_observation_triples(
-                graph, observation_uri, sim.simulation_dataset_id, variable, concept_uri
+                graph, observation_uri, sim.simulation_dataset_id, variable, concept_uri, run_uri
+            )
+
+        return graph
+
+    def build_sensor(self, sensor: SensorDTO) -> Graph:
+        graph = Graph()
+        graph.bind("leco", self._leco)
+        graph.bind("sosa", SOSA)
+        graph.bind("xsd", XSD)
+        graph.bind("rdfs", RDFS)
+
+        sensor_uri = self._sensor_uri(sensor.id)
+        self._add_sensor_triples(graph, sensor_uri, sensor)
+
+        # TODO: sensors linked to a modular component get no feature of interest
+        # until components are published to Fuseki.
+        feature_uri = self._building_uri(sensor.bim_dataset_id) if sensor.bim_dataset_id else None
+
+        for observation_type in sensor.observation_types:
+            name = _strip_html(observation_type.label)
+            concept_uri = self._observable_property_uri(name)
+            self._add_observable_property_triples(graph, concept_uri, name, observation_type.unit)
+            graph.add((sensor_uri, SOSA.observes, concept_uri))
+
+            observation_uri = self._sensor_observation_uri(sensor.id, observation_type.id)
+            graph.add((observation_uri, RDF.type, self._leco.Observation))
+            graph.add((observation_uri, RDF.type, SOSA.Observation))
+            graph.add((observation_uri, RDFS.label, Literal(f"{name} ({sensor.name})")))
+            graph.add((observation_uri, SOSA.madeBySensor, sensor_uri))
+            graph.add((observation_uri, SOSA.observedProperty, concept_uri))
+            if feature_uri is not None:
+                graph.add((observation_uri, SOSA.hasFeatureOfInterest, feature_uri))
+            graph.add(
+                (
+                    observation_uri,
+                    self._leco.timeSeriesRef,
+                    Literal(
+                        self._sensor_timeseries_ref(sensor.id, observation_type.id), datatype=XSD.anyURI
+                    ),
+                )
             )
 
         return graph
@@ -168,22 +227,38 @@ class RdfModelBuilder:
                 (dataset_uri, self._leco.hasSize, Literal(dataset.size_bytes, datatype=XSD.decimal))
             )
 
-    def _add_observable_property_triples(self, graph: Graph, concept_uri: URIRef, variable) -> None:
+    def _add_observable_property_triples(
+        self, graph: Graph, concept_uri: URIRef, name: str, unit: str | None
+    ) -> None:
         # Derived only from name + unit, so every graph writes identical triples.
         graph.add((concept_uri, RDF.type, self._leco.ObservableProperty))
         graph.add((concept_uri, RDF.type, SOSA.ObservableProperty))
-        graph.add((concept_uri, RDFS.label, Literal(variable.variable_name)))
-        if variable.unit:
-            graph.add((concept_uri, self._leco.hasUnit, Literal(variable.unit)))
+        graph.add((concept_uri, RDFS.label, Literal(name)))
+        if unit:
+            graph.add((concept_uri, self._leco.hasUnit, Literal(unit)))
+
+    def _add_sensor_triples(self, graph: Graph, sensor_uri: URIRef, sensor: SensorDTO) -> None:
+        graph.add((sensor_uri, RDF.type, self._leco.Sensor))
+        graph.add((sensor_uri, RDF.type, SOSA.Sensor))
+        graph.add((sensor_uri, self._leco.hasIdentifier, Literal(str(sensor.id))))
+        graph.add((sensor_uri, self._leco.hasSensorId, Literal(sensor.external_id)))
+        graph.add((sensor_uri, RDFS.label, Literal(sensor.name)))
 
     def _add_observation_triples(
-        self, graph: Graph, observation_uri: URIRef, simulation_dataset_id, variable, concept_uri: URIRef
+        self,
+        graph: Graph,
+        observation_uri: URIRef,
+        simulation_dataset_id,
+        variable,
+        concept_uri: URIRef,
+        run_uri: URIRef,
     ) -> None:
         graph.add((observation_uri, RDF.type, self._leco.Observation))
         graph.add((observation_uri, RDF.type, SOSA.Observation))
         graph.add((observation_uri, self._leco.hasIdentifier, Literal(str(variable.id))))
         label = f"{variable.variable_name} ({variable.key})" if variable.key else variable.variable_name
         graph.add((observation_uri, RDFS.label, Literal(label)))
+        graph.add((observation_uri, self._leco.madeBySimulationRun, run_uri))
         graph.add((observation_uri, SOSA.observedProperty, concept_uri))
         if variable.space_global_id:
             graph.add(
@@ -263,3 +338,24 @@ class RdfModelBuilder:
             f"{self._api_base_url}/simulations/{simulation_dataset_id}/timeseries"
             f"?variable_id={simulation_variable_id}"
         )
+
+    def _sensor_uri(self, sensor_id) -> URIRef:
+        return URIRef(f"{self._leco}sensor-{sensor_id}")
+
+    def _sensor_observation_uri(self, sensor_id, observation_type_id) -> URIRef:
+        return URIRef(f"{self._leco}sensor-observation-{sensor_id}-{observation_type_id}")
+
+    def _sensor_timeseries_ref(self, sensor_id, observation_type_id) -> str:
+        # app/api/sensors.py: get_sensor_timestamp_bounds. The readings endpoint
+        # (list_sensor_timeseries) requires start/end, which a static reference
+        # cannot carry, so this points to the series' time range; a client then
+        # calls /timeseries with the same observation_type_id and that range.
+        return (
+            f"{self._api_base_url}/sensors/{sensor_id}/timeseries/bounds"
+            f"?observation_type_id={observation_type_id}"
+        )
+
+
+def _strip_html(text: str) -> str:
+    # e.g. "Window Open Detection<i class='hi hi-beta'></i>" -> "Window Open Detection"
+    return re.sub(r"<[^>]*>", "", text).strip()

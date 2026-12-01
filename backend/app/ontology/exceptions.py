@@ -13,6 +13,10 @@ class SimulationDatasetNotFoundError(OntologyServiceError):
     """Raised when the referenced simulation_dataset_id has no matching row."""
 
 
+class SensorNotFoundError(OntologyServiceError):
+    """Raised when the referenced sensor id has no matching registered sensor."""
+
+
 class OntologyValidationError(OntologyServiceError):
     """Raised when generated Turtle fails to parse back with rdflib."""
 
