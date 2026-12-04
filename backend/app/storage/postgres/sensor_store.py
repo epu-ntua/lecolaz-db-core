@@ -141,6 +141,7 @@ class SensorStore:
         """Return one registered sensor; same visibility rules as list_registered."""
         statement = select(
             Sensor.id, Sensor.external_id, Sensor.name, Sensor.bim_dataset_id,
+            Sensor.modular_component_id,
         ).where(
             Sensor.id == sensor_id,
             Sensor.sensor_family.in_(("ham", "openmeteo")),

@@ -17,6 +17,10 @@ class SensorNotFoundError(OntologyServiceError):
     """Raised when the referenced sensor id has no matching registered sensor."""
 
 
+class ModularComponentNotFoundError(OntologyServiceError):
+    """Raised when the referenced modular component id has no matching row."""
+
+
 class OntologyValidationError(OntologyServiceError):
     """Raised when generated Turtle fails to parse back with rdflib."""
 

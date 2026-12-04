@@ -78,16 +78,28 @@ class SensorDTO:
     id: uuid.UUID
     external_id: str
     name: str
+    # At most one of the two links is set.
     bim_dataset_id: uuid.UUID | None
+    modular_component_id: uuid.UUID | None
     # Only the types the sensor has recorded values for.
     observation_types: list[SensorObservationTypeDTO] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
+class ModularComponentDTO:
+    id: uuid.UUID
+    name: str
+    # FacadeElement / InteriorWall / FloorCovering, same names as the leco: subclasses
+    component_class: str
+    # Building the component is placed in, if any
+    bim_dataset_id: uuid.UUID | None
+
+
+@dataclass(frozen=True)
 class SyncResult:
-    # bim_dataset_id, simulation_dataset_id or sensor id, depending on what was synced
+    # bim_dataset_id, simulation_dataset_id, sensor id or component id, depending on what was synced
     source_id: uuid.UUID
-    # None for sensors: they have no datasets row
+    # None for sensors and components: they have no datasets row
     dataset_id: uuid.UUID | None
     graph_uri: str
     success: bool

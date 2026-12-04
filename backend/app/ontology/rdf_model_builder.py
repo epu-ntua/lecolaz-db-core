@@ -51,7 +51,9 @@ variable_name        -> leco:ObservableProperty (+ sosa:ObservableProperty),
 
 Concept URI = variable name split on any non-alphanumeric character, each
 word capitalised, joined: "Zone Mean Air Temperature" -> leco:ZoneMeanAirTemperature,
-"Electricity:Facility" -> leco:ElectricityFacility. The same name always gives
+"Electricity:Facility" -> leco:ElectricityFacility. Subscript/superscript digits
+count as digits and a decimal point between digits becomes "_":
+"CO₂ Concentration" -> leco:CO2Concentration, "PM2.5" -> leco:PM2_5. The same name always gives
 the same URI, so every simulation graph that uses a concept writes identical
 definition triples; concepts are not stored in a shared graph.
 
@@ -70,15 +72,27 @@ type label        -> leco:ObservableProperty (+ sosa:ObservableProperty),
     Sensor      sosa:observes               <ObservableProperty concept>
     Observation sosa:madeBySensor           Sensor (exactly one)
     Observation sosa:observedProperty       <ObservableProperty concept>
-    Observation sosa:hasFeatureOfInterest   Building (only when the sensor is linked to a BIM dataset)
+    Observation sosa:hasFeatureOfInterest   ModularComponent or Building the sensor is linked to
+                                            (a sensor has at most one link; none -> omitted)
     Observation leco:timeSeriesRef          API URL returning the time range of its series
                                             (GET /sensors/{id}/timeseries/bounds)
 
-Sensors linked to a modular component get no feature of interest yet:
-components are not published to Fuseki. Type labels are stripped of HTML
-markup (the HAM catalog has some) before they become concept URIs/labels.
+Type labels are stripped of HTML markup (the HAM catalog has some) before they
+become concept URIs/labels.
+
+Modular component mapping, build_component():
+
+modular_components -> leco:{component_class} (FacadeElement / InteriorWall /
+                      FloorCovering), leco:ModularComponent and bot:Element
+
+    Building bot:containsElement ModularComponent (only when the component is
+                                                   placed in a BIM building)
+
+The DPP (modular_components.dpp: dimensions, materials, lifecycle, carbon) is
+not mapped yet: it is a draft JSON expected to move to its own table.
 """
 
+import logging
 import re
 from pathlib import PurePath
 
@@ -86,7 +100,9 @@ from rdflib import Graph, Literal, Namespace, RDF, RDFS, URIRef
 from rdflib.namespace import DCTERMS, XSD
 
 from app.core.config import settings
-from app.ontology.dto import BimDatasetDTO, SensorDTO, SimulationDatasetDTO
+from app.ontology.dto import BimDatasetDTO, ModularComponentDTO, SensorDTO, SimulationDatasetDTO
+
+logger = logging.getLogger("uvicorn.error")
 
 BOT = Namespace("https://w3id.org/bot#")
 SOSA = Namespace("http://www.w3.org/ns/sosa/")
@@ -176,12 +192,26 @@ class RdfModelBuilder:
         sensor_uri = self._sensor_uri(sensor.id)
         self._add_sensor_triples(graph, sensor_uri, sensor)
 
-        # TODO: sensors linked to a modular component get no feature of interest
-        # until components are published to Fuseki.
-        feature_uri = self._building_uri(sensor.bim_dataset_id) if sensor.bim_dataset_id else None
+        # The database allows at most one of the two links (ck_sensors_single_link).
+        if sensor.modular_component_id:
+            feature_uri = self._component_uri(sensor.modular_component_id)
+        elif sensor.bim_dataset_id:
+            feature_uri = self._building_uri(sensor.bim_dataset_id)
+        else:
+            feature_uri = None
 
         for observation_type in sensor.observation_types:
             name = _strip_html(observation_type.label)
+            if not _concept_name(name):
+                # No letters/digits left for the concept URI, which would be the
+                # leco: namespace itself; the type is left out.
+                logger.warning(
+                    "Sensor %s: observation type %s has no usable label (%r); not mapped",
+                    sensor.id,
+                    observation_type.id,
+                    observation_type.label,
+                )
+                continue
             concept_uri = self._observable_property_uri(name)
             self._add_observable_property_triples(graph, concept_uri, name, observation_type.unit)
             graph.add((sensor_uri, SOSA.observes, concept_uri))
@@ -203,6 +233,25 @@ class RdfModelBuilder:
                     ),
                 )
             )
+
+        return graph
+
+    def build_component(self, component: ModularComponentDTO) -> Graph:
+        graph = Graph()
+        graph.bind("leco", self._leco)
+        graph.bind("bot", BOT)
+        graph.bind("rdfs", RDFS)
+
+        component_uri = self._component_uri(component.id)
+        # The subclass, its superclass and the BOT class: Fuseki has no inference.
+        graph.add((component_uri, RDF.type, self._leco[component.component_class]))
+        graph.add((component_uri, RDF.type, self._leco.ModularComponent))
+        graph.add((component_uri, RDF.type, BOT.Element))
+        graph.add((component_uri, self._leco.hasIdentifier, Literal(str(component.id))))
+        graph.add((component_uri, RDFS.label, Literal(component.name)))
+
+        if component.bim_dataset_id:
+            graph.add((self._building_uri(component.bim_dataset_id), BOT.containsElement, component_uri))
 
         return graph
 
@@ -327,10 +376,9 @@ class RdfModelBuilder:
         return URIRef(f"{self._leco}simulation-observation-{simulation_dataset_id}-{eso_variable_id}")
 
     def _observable_property_uri(self, variable_name: str) -> URIRef:
-        # Two names differing only in separators (e.g. "A:B" / "A B") would
-        # share a URI; not expected in EnergyPlus output.
-        words = re.split(r"[^0-9A-Za-z]+", variable_name)
-        return self._leco["".join(word[0].upper() + word[1:] for word in words if word)]
+        # Used for EnergyPlus variable names and sensor type labels. Names that
+        # differ only in separators (e.g. "A:B" / "A B") share a URI.
+        return self._leco[_concept_name(variable_name)]
 
     def _timeseries_ref(self, simulation_dataset_id, simulation_variable_id) -> str:
         # app/api/simulations.py: list_simulation_timeseries
@@ -338,6 +386,9 @@ class RdfModelBuilder:
             f"{self._api_base_url}/simulations/{simulation_dataset_id}/timeseries"
             f"?variable_id={simulation_variable_id}"
         )
+
+    def _component_uri(self, component_id) -> URIRef:
+        return URIRef(f"{self._leco}component-{component_id}")
 
     def _sensor_uri(self, sensor_id) -> URIRef:
         return URIRef(f"{self._leco}sensor-{sensor_id}")
@@ -354,6 +405,18 @@ class RdfModelBuilder:
             f"{self._api_base_url}/sensors/{sensor_id}/timeseries/bounds"
             f"?observation_type_id={observation_type_id}"
         )
+
+
+# Subscript/superscript digits read as digits: "CO₂" -> "CO2".
+_DIGITS = str.maketrans("₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹", "01234567890123456789")
+# Runs of non-alphanumeric characters, except a decimal point between digits.
+_NAME_SEPARATORS = re.compile(r"(?:[^0-9A-Za-z.]|(?<!\d)\.|\.(?!\d))+")
+
+
+def _concept_name(name: str) -> str:
+    # "Zone Mean Air Temperature" -> "ZoneMeanAirTemperature", "PM2.5 count" -> "PM2_5Count"
+    words = _NAME_SEPARATORS.split(name.translate(_DIGITS))
+    return "".join(word[0].upper() + word[1:] for word in words if word).replace(".", "_")
 
 
 def _strip_html(text: str) -> str:

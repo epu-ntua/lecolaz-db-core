@@ -1,21 +1,21 @@
 # app/ontology/service.py
 """
 OntologyService orchestrates the Postgres -> RDF -> Fuseki sync flow for BIM
-datasets, simulation datasets and sensors:
+datasets, simulation datasets, sensors and modular components:
 
     1. Read the persisted entities (bim_datasets/bim_storeys/bim_spaces,
-       simulation_datasets/simulation_variables, or sensors and the
-       observation types they have values for).
+       simulation_datasets/simulation_variables, sensors and the observation
+       types they have values for, or modular_components).
     2. Build an rdflib Graph from them (RdfModelBuilder).
     3. Serialize to Turtle and validate it parses (TurtleSerializer).
     4. PUT it to Fuseki as the source's named graph (FusekiClient).
     5. Record success/failure on datasets.kg_synced* in its own transaction
-       (BIM/simulation only: sensors have no datasets row).
+       (BIM/simulation only: sensors and components have no datasets row).
 
 RDF build/serialization and Fuseki failures are recorded on the dataset row
 (if any) and returned as a failed SyncResult; DB errors and a missing source
-(BimDatasetNotFoundError / SimulationDatasetNotFoundError / SensorNotFoundError)
-raise.
+(BimDatasetNotFoundError / SimulationDatasetNotFoundError / SensorNotFoundError /
+ModularComponentNotFoundError) raise.
 
 It also reloads the ontology schema from its file in the repo into Fuseki's
 schema graph (reload_schema); failures there raise.
@@ -31,6 +31,7 @@ from rdflib import Graph
 
 from app.core.config import settings
 from app.ontology.config import (
+    build_component_graph_uri,
     build_graph_uri,
     build_schema_graph_uri,
     build_sensor_graph_uri,
@@ -38,6 +39,7 @@ from app.ontology.config import (
 )
 from app.ontology.dto import (
     BimDatasetDTO,
+    ModularComponentDTO,
     SensorDTO,
     SensorObservationTypeDTO,
     SimulationDatasetDTO,
@@ -48,6 +50,7 @@ from app.ontology.dto import (
 )
 from app.ontology.exceptions import (
     BimDatasetNotFoundError,
+    ModularComponentNotFoundError,
     OntologyServiceError,
     OntologyValidationError,
     SchemaFileError,
@@ -61,12 +64,15 @@ from app.storage.postgres.bim_space_store import BimSpaceStore
 from app.storage.postgres.bim_store import BimStore
 from app.storage.postgres.bim_storey_store import BimStoreyStore
 from app.storage.postgres.dataset_store import DatasetStore
+from app.storage.postgres.modular_component_store import ModularComponentStore
 from app.storage.postgres.observation_value_store import ObservationValueStore
 from app.storage.postgres.sensor_store import SensorStore
 from app.storage.postgres.simulation_store import SimulationStore
 from app.storage.postgres.simulation_variable_store import SimulationVariableStore
 
 logger = logging.getLogger("uvicorn.error")
+
+_COMPONENT_PAGE_SIZE = 100
 
 
 class OntologyService:
@@ -84,6 +90,7 @@ class OntologyService:
         simulation_variable_store: SimulationVariableStore | None = None,
         sensor_store: SensorStore | None = None,
         observation_value_store: ObservationValueStore | None = None,
+        modular_component_store: ModularComponentStore | None = None,
         schema_path: str | None = None,
     ) -> None:
         self._rdf_model_builder = rdf_model_builder or RdfModelBuilder()
@@ -97,6 +104,7 @@ class OntologyService:
         self._simulation_variable_store = simulation_variable_store or SimulationVariableStore()
         self._sensor_store = sensor_store or SensorStore()
         self._observation_value_store = observation_value_store or ObservationValueStore()
+        self._modular_component_store = modular_component_store or ModularComponentStore()
         self._schema_path = Path(schema_path or settings.LECO_SCHEMA_PATH)
 
     def sync_bim_dataset(self, *, bim_dataset_id: uuid.UUID) -> SyncResult:
@@ -170,33 +178,65 @@ class OntologyService:
         (PUT replaces the graph, so unchanged sensors end up identical). Graphs of
         sensors that are no longer registered are not deleted.
         """
-        sensors = self._sensor_store.list_registered()
+        sensor_ids = [row["id"] for row in self._sensor_store.list_registered()]
+        return self._sync_each(sensor_ids, self.sync_sensor, "sensor_id")
 
+    def sync_component(self, *, component_id: uuid.UUID) -> SyncResult:
+        component_data = self._load_component(component_id)
+        return self._sync(
+            source_id=component_data.id,
+            dataset_id=None,
+            graph_uri=build_component_graph_uri(component_data.id),
+            build_graph=lambda: self._rdf_model_builder.build_component(component_data),
+        )
+
+    def sync_all_components(self) -> dict:
+        """Rebuilds the graph of every modular component.
+
+        Same approach as sync_all_sensors: components have no kg_synced state, so
+        all of them are rebuilt each time. Graphs of deleted components are not deleted.
+        """
+        component_ids = [uuid.UUID(row["id"]) for row in self._list_all_components()]
+        return self._sync_each(component_ids, self.sync_component, "component_id")
+
+    def _sync_each(self, source_ids: list[uuid.UUID], sync: Callable[..., SyncResult], id_kwarg: str) -> dict:
+        """Runs sync for every id; a failure is reported and does not stop the others."""
         succeeded = 0
         failed = 0
         errors: list[dict] = []
 
-        for row in sensors:
+        for source_id in source_ids:
             try:
-                result = self.sync_sensor(sensor_id=row["id"])
+                result = sync(**{id_kwarg: source_id})
             except Exception as exc:
-                logger.exception("Ontology sensor sync failed to run for sensor_id=%s", row["id"])
+                logger.exception("Ontology sync failed to run for %s=%s", id_kwarg, source_id)
                 failed += 1
-                errors.append({"sensor_id": str(row["id"]), "error": str(exc)})
+                errors.append({id_kwarg: str(source_id), "error": str(exc)})
                 continue
 
             if result.success:
                 succeeded += 1
             else:
                 failed += 1
-                errors.append({"sensor_id": str(row["id"]), "error": result.error})
+                errors.append({id_kwarg: str(source_id), "error": result.error})
 
         return {
-            "total": len(sensors),
+            "total": len(source_ids),
             "succeeded": succeeded,
             "failed": failed,
             "errors": errors,
         }
+
+    def _list_all_components(self) -> list[dict]:
+        # ModularComponentStore.list_components is paginated (API listing).
+        components: list[dict] = []
+        while True:
+            page = self._modular_component_store.list_components(
+                limit=_COMPONENT_PAGE_SIZE, offset=len(components)
+            )
+            components.extend(page)
+            if len(page) < _COMPONENT_PAGE_SIZE:
+                return components
 
     def reload_schema(self) -> dict:
         """Loads the schema file into the schema graph, replacing its triples."""
@@ -261,7 +301,7 @@ class OntologyService:
                 graph_uri,
                 error_message,
             )
-            # Sensors have no datasets row (dataset_id None), so there is no sync state to record.
+            # Sensors and components have no datasets row (dataset_id None), so there is no sync state to record.
             if dataset_id is not None:
                 self._mark_sync_failed(dataset_id, error_message)
             return SyncResult(
@@ -396,10 +436,23 @@ class OntologyService:
             external_id=sensor["external_id"],
             name=sensor["name"],
             bim_dataset_id=sensor["bim_dataset_id"],
+            modular_component_id=sensor["modular_component_id"],
             observation_types=[
                 SensorObservationTypeDTO(id=t["id"], label=t["label"], unit=t["unit"])
                 for t in observation_types
             ],
+        )
+
+    def _load_component(self, component_id: uuid.UUID) -> ModularComponentDTO:
+        component = self._modular_component_store.get_by_id(component_id)
+        if component is None:
+            raise ModularComponentNotFoundError(f"Modular component {component_id} not found")
+
+        return ModularComponentDTO(
+            id=uuid.UUID(component["id"]),
+            name=component["name"],
+            component_class=component["component_class"],
+            bim_dataset_id=uuid.UUID(component["bim_dataset_id"]) if component["bim_dataset_id"] else None,
         )
 
     def _mark_sync_succeeded(self, dataset_id: uuid.UUID, synced_at: datetime) -> None:

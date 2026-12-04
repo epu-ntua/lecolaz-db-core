@@ -1,6 +1,6 @@
 # tests/test_rdf_model_builder_schema.py
 """
-Checks that RdfModelBuilder (BIM, simulation and sensor graphs) only emits leco:
+Checks that RdfModelBuilder (BIM, simulation, sensor and component graphs) only emits leco:
 terms declared in the ontology schema TTL
 (resources/ontology/le_colaz_ontology_schema.ttl).
 
@@ -23,6 +23,7 @@ from rdflib.namespace import XSD
 
 from app.ontology.dto import (
     BimDatasetDTO,
+    ModularComponentDTO,
     SensorDTO,
     SensorObservationTypeDTO,
     SimulationDatasetDTO,
@@ -293,7 +294,9 @@ class SimulationRdfModelBuilderSchemaTest(unittest.TestCase):
         self.assertEqual(list(self.graph.triples((None, SOSA.madeBySensor, None))), [])
 
 
-def _sample_sensor(bim_dataset_id: uuid.UUID | None = None) -> SensorDTO:
+def _sample_sensor(
+    bim_dataset_id: uuid.UUID | None = None, modular_component_id: uuid.UUID | None = None
+) -> SensorDTO:
     def observation_type(label, unit):
         return SensorObservationTypeDTO(id=uuid.uuid4(), label=label, unit=unit)
 
@@ -302,6 +305,7 @@ def _sample_sensor(bim_dataset_id: uuid.UUID | None = None) -> SensorDTO:
         external_id="44:17:93:16:cc:3e",
         name="Ham Plug",
         bim_dataset_id=bim_dataset_id,
+        modular_component_id=modular_component_id,
         observation_types=[
             observation_type("Power", "W"),
             observation_type("Humidity", "%"),
@@ -401,6 +405,121 @@ class SensorRdfModelBuilderSchemaTest(unittest.TestCase):
         graph = self.builder.build_sensor(replace(self.sample, observation_types=[]))
         self.assertEqual(list(graph.subjects(RDF.type, URIRef(LECO + "Observation"))), [])
         self.assertIsNotNone(graph.value(predicate=RDF.type, object=URIRef(LECO + "Sensor")))
+
+    def test_sensor_on_component_observes_the_component(self) -> None:
+        component = _sample_component()
+        graph = self.builder.build_sensor(_sample_sensor(modular_component_id=component.id))
+        component_uri = self.builder.build_component(component).value(
+            predicate=RDF.type, object=URIRef(LECO + "ModularComponent")
+        )
+        features = list(graph.objects(None, SOSA.hasFeatureOfInterest))
+        self.assertEqual(len(features), 3)
+        self.assertEqual(set(features), {component_uri})
+
+    def test_type_without_usable_label_is_left_out(self) -> None:
+        unusable = SensorObservationTypeDTO(id=uuid.uuid4(), label="<i class='hi hi-beta'></i>", unit="")
+        sample = replace(self.sample, observation_types=[*self.sample.observation_types, unusable])
+
+        with self.assertLogs("uvicorn.error", level="WARNING"):
+            graph = self.builder.build_sensor(sample)
+
+        self.assertEqual(
+            len(set(graph.subjects(RDF.type, URIRef(LECO + "Observation")))), len(self.sample.observation_types)
+        )
+        self.assertNotIn(URIRef(LECO), set(graph.all_nodes()))
+
+    def test_concept_names_keep_digits_apart(self) -> None:
+        expected = {
+            "CO₂ Concentration": "CO2Concentration",
+            "Equiv. CO₂ Concentration": "EquivCO2Concentration",
+            "PM1.0": "PM1_0",
+            "PM10.0 count": "PM10_0Count",
+            "Electricity:Facility": "ElectricityFacility",
+        }
+        for name, local_name in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.builder._observable_property_uri(name), URIRef(LECO + local_name))
+
+        co2 = SensorObservationTypeDTO(id=uuid.uuid4(), label="CO₂ Concentration", unit="ppm")
+        graph = self.builder.build_sensor(replace(self.sample, observation_types=[co2]))
+        self.assertEqual(
+            graph.value(URIRef(LECO + "CO2Concentration"), RDFS.label), Literal("CO₂ Concentration")
+        )
+
+
+def _sample_component(bim_dataset_id: uuid.UUID | None = None) -> ModularComponentDTO:
+    return ModularComponentDTO(
+        id=uuid.UUID("de1f994c-18b9-43a9-9a74-7fe93847061a"),
+        name="Facade cladding panel",
+        component_class="FacadeElement",
+        bim_dataset_id=bim_dataset_id,
+    )
+
+
+class ComponentRdfModelBuilderSchemaTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.declared = None
+        if SCHEMA_PATH.is_file():
+            schema = Graph().parse(SCHEMA_PATH, format="turtle")
+            cls.declared = {
+                str(s) for s in schema.subjects() if isinstance(s, URIRef) and str(s).startswith(LECO)
+            }
+        cls.builder = RdfModelBuilder(namespace=LECO)
+        cls.bim = _sample_bim_dataset()
+        cls.graph = cls.builder.build_component(_sample_component(bim_dataset_id=cls.bim.bim_dataset_id))
+
+    def _require_schema(self) -> None:
+        if self.declared is None:
+            self.skipTest(f"Schema not found at {SCHEMA_PATH}; set LECO_SCHEMA_PATH")
+
+    def _component(self) -> URIRef:
+        return self.graph.value(predicate=RDF.type, object=URIRef(LECO + "ModularComponent"))
+
+    def test_leco_predicates_are_declared(self) -> None:
+        self._require_schema()
+        undeclared = sorted(
+            {str(p) for p in self.graph.predicates() if str(p).startswith(LECO)} - self.declared
+        )
+        self.assertEqual(undeclared, [], f"Undeclared leco: predicates: {undeclared}")
+
+    def test_leco_classes_are_declared(self) -> None:
+        self._require_schema()
+        undeclared = sorted(
+            {str(o) for o in self.graph.objects(None, RDF.type) if str(o).startswith(LECO)}
+            - self.declared
+        )
+        self.assertEqual(undeclared, [], f"Undeclared leco: classes: {undeclared}")
+
+    def test_typed_with_subclass_superclass_and_bot_element(self) -> None:
+        component = self._component()
+        self.assertEqual(
+            set(self.graph.objects(component, RDF.type)),
+            {URIRef(LECO + "FacadeElement"), URIRef(LECO + "ModularComponent"), BOT.Element},
+        )
+
+    def test_identity(self) -> None:
+        component = self._component()
+        self.assertEqual(
+            self.graph.value(component, URIRef(LECO + "hasIdentifier")),
+            Literal("de1f994c-18b9-43a9-9a74-7fe93847061a"),
+        )
+        self.assertEqual(self.graph.value(component, RDFS.label), Literal("Facade cladding panel"))
+
+    def test_placed_component_is_contained_in_the_bim_building(self) -> None:
+        bim_building = self.builder.build(self.bim).value(predicate=RDF.type, object=URIRef(LECO + "Building"))
+        self.assertEqual(
+            list(self.graph.subject_objects(BOT.containsElement)), [(bim_building, self._component())]
+        )
+
+    def test_unplaced_component_has_no_building(self) -> None:
+        graph = self.builder.build_component(_sample_component())
+        self.assertEqual(list(graph.triples((None, BOT.containsElement, None))), [])
+
+    def test_dpp_is_not_mapped(self) -> None:
+        for prop in ("hasWidth", "hasHeight", "hasThickness", "hasCurrentLifecycleStage", "hasDPP",
+                     "hasMaterial", "hasComponentType"):
+            self.assertEqual(list(self.graph.triples((None, URIRef(LECO + prop), None))), [], prop)
 
 
 if __name__ == "__main__":

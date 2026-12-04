@@ -78,6 +78,7 @@ class SyncSensorTest(unittest.TestCase):
             "external_id": "44:17:93:16:cc:3e",
             "name": "Ham Plug",
             "bim_dataset_id": None,
+            "modular_component_id": None,
         }
         types = [
             {"id": uuid.uuid4(), "label": "Power", "unit": "W"},
@@ -130,7 +131,13 @@ class SyncSensorTest(unittest.TestCase):
 
 
 def _sensor_row(name: str) -> dict:
-    return {"id": uuid.uuid4(), "external_id": f"ext-{name}", "name": name, "bim_dataset_id": None}
+    return {
+        "id": uuid.uuid4(),
+        "external_id": f"ext-{name}",
+        "name": name,
+        "bim_dataset_id": None,
+        "modular_component_id": None,
+    }
 
 
 class SyncAllSensorsTest(unittest.TestCase):
