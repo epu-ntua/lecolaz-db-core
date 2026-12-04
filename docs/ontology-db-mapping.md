@@ -19,7 +19,7 @@ Other prefixes: `bot: <https://w3id.org/bot#>`, `sosa: <http://www.w3.org/ns/sos
 | Whole-graph replace | Each sync builds the full graph from Postgres and `PUT`s it (Graph Store Protocol). Re-sync is idempotent; there is no partial update. |
 | No inference in Fuseki | Instances are given every class explicitly: subclass + superclass (`leco:BIMDataset` + `leco:Dataset`) and the leco: + bot:/sosa: class (`leco:Space` + `bot:Space`). |
 | Values stay in Postgres | Time series (`simulation_timeseries`, `observation_values`) are never copied. An Observation carries only metadata and a `leco:timeSeriesRef` URL to the API. |
-| `hasIdentifier` = Postgres primary key | Gives the way back from the graph to the DB row (UUID as string). |
+| `hasIdentifier` = Postgres primary key | Gives the way back from the graph to the DB row (UUID as string). Sensor Observations and Buildings have none (no single row behind them). |
 | Absent value → no triple | Nullable columns that are NULL/empty produce no triple (no empty literals). |
 
 ### When graphs are written
@@ -85,7 +85,7 @@ Graphs are never deleted: deleting a dataset, sensor or component in Postgres le
 | | Space | `bim_spaces.name` | |
 | | Observation (simulation) | `simulation_variables.variable_name`, plus ` ({key})` when `key` is set | |
 | | Observation (sensor) | `"{type label} ({sensors.name})"` | |
-| | ObservableProperty | `variable_name` / `observation_types.label` (HTML stripped) | |
+| | ObservableProperty | `variable_name` / `observation_types.label` (HTML stripped) | original text, e.g. `CO₂`, not the URI form |
 | | Sensor | `sensors.name` | |
 | | ModularComponent | `modular_components.name` | |
 
@@ -135,13 +135,16 @@ Graphs are never deleted: deleting a dataset, sensor or component in Postgres le
 - Only "registered" sensors are synced: `sensor_family` in (`ham`, `openmeteo`) and `external_id` not NULL (`SensorStore.get_registered_by_id`).
 - **Observations exist only for observation types with at least one value** in `observation_values` for that sensor (one Observation per time series). A sensor without readings yields only the Sensor node.
 - A sensor is linked to at most one component or one building (DB constraint `ck_sensors_single_link`); the code checks the component link first.
+- FeatureOfInterest is the component, else the building. Space and PilotSite are not used: `sensors.space` is free text (no link to `bim_spaces`) and there is no pilot-site table. With such links, the order would be component → space → building → pilot site.
 - Sensor `timeSeriesRef` points to the `/timeseries/bounds` endpoint, because `/timeseries` requires `start`/`end` that a static reference cannot carry; a client first gets the bounds, then calls `/timeseries`.
 
 **ObservableProperty concepts (dynamic)**
-- Created from the name, not from the schema's controlled concepts. Rule: strip HTML (sensor labels), split on any non-alphanumeric character, capitalise the first letter of each word, join: `Zone Mean Air Temperature` → `leco:ZoneMeanAirTemperature`, `Electricity:Facility` → `leco:ElectricityFacility`.
+- Created from the name, not from the schema's controlled concepts. Rule (`_concept_name` in `rdf_model_builder.py`): strip HTML (sensor labels); read subscript/superscript digits as digits; split on any non-alphanumeric character except a decimal point between digits, which becomes `_`; capitalise the first letter of each word; join. Examples: `Zone Mean Air Temperature` → `leco:ZoneMeanAirTemperature`, `Electricity:Facility` → `leco:ElectricityFacility`, `CO₂ Concentration` → `leco:CO2Concentration`, `PM2.5` → `leco:PM2_5`. `rdfs:label` keeps the original text (`CO₂ Concentration`).
+- A sensor type whose label has no letters or digits left (after stripping HTML) is not mapped and a warning is logged; no such label exists in the current catalog.
 - The definition (types, label, unit) is written into every graph that uses the concept; identical name + unit → identical triples.
-- A simulation variable and a sensor type normalising to the same name share one concept. If their units differ, the concept ends up with two `hasUnit` values in the union graph.
-- Names differing only in separators (`A:B` vs `A B`) would collide; not seen in current data.
+- Types with the same name share one concept, across simulations and sensor families: HAM and Open-Meteo `Humidity`; HAM `Barometric Pressure` and Open-Meteo `Barometric pressure`. When the label spelling differs, the concept gets one `rdfs:label` per spelling in the union graph. If units differed, it would also get two `hasUnit` values; none differ in the current data.
+- The catalog is mirrored as is: the 18 HAM types labelled `label` (generic inputs `GI*`, `u0`–`u9`) all map to `leco:Label`, and `UID`/`BUID` both map to `leco:UID`.
+- Names differing only in separators (`A:B` vs `A B`) would collide; not seen in current data (141 sensor type labels, 44 simulation variable names checked).
 - Concepts are not linked to the controlled concepts in the schema (`leco:IndoorAirTemperature`, …).
 
 **Modular components**
